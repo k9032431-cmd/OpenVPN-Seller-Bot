@@ -2,7 +2,7 @@
 
 Админ: 💰 Продажи (цена, срок пакета, Binance API, Binance Pay ID, сети USDT, история оплат),
        ⚙️ Настройки (Gmail для отправки ключей), 🎁 выдать пакет ключей диллеру.
-Диллер: 💳 Купить ключи → количество → способ оплаты → счёт с уникальной суммой → автопроверка.
+Диллер: 💳 Купить ключи → количество → способ оплаты → счёт → «✅ Я оплатил» → TxID → проверка в Binance.
 Все: 📧 отправить ключ на email клиента.
 """
 from __future__ import annotations
@@ -42,6 +42,7 @@ class Gift(StatesGroup):
 
 class Buy(StatesGroup):
     qty = State()
+    txid = State()
 
 
 class KeyEmail(StatesGroup):
@@ -96,7 +97,7 @@ def buy_screen(db: DB, dealer, top: str = "", error: str = ""):
     info = fields(("Цена", f"{s.price} USDT за ключ"), ("Срок", f"{s.days} дн. с момента оплаты"),
                   ("Сейчас можно создать", db.credits_left(dealer["id"])))
     return screen("💳 Купить ключи", top, info, "Сколько ключей купить?", f"⚠️ {error}" if error else None,
-                  hint=f"Минимум {s.min_qty} шт. Ключи появятся автоматически сразу после оплаты"), ikb(*rows)
+                  hint=f"Минимум {s.min_qty} шт. После оплаты пришлите боту ID транзакции — ключи начислятся сразу"), ikb(*rows)
 
 
 def methods_screen(db: DB, qty: int):
@@ -108,6 +109,17 @@ def methods_screen(db: DB, qty: int):
     rows.append(nav("buy"))
     return screen("💳 Способ оплаты", fields(("Ключей", qty), ("Сумма", f"≈ {payments.fmt(s.price * qty)} USDT")),
                   "Как будете платить?" if len(rows) > 1 else "Способы оплаты пока не настроены."), ikb(*rows)
+
+
+TXID_HELP = {
+    "pay": "Binance → Pay → История → ваш перевод → <b>Order ID / ID транзакции</b>",
+    "chain": "Биржа/кошелёк → История выводов → ваш перевод → <b>TxID</b> (хеш транзакции). "
+             "Можно прислать ссылку на транзакцию в обозревателе блокчейна.",
+}
+
+
+def txid_help(method: str) -> str:
+    return TXID_HELP["pay" if method == "pay" else "chain"]
 
 
 def invoice_screen(db: DB, inv, top: str = ""):
@@ -123,21 +135,23 @@ def invoice_screen(db: DB, inv, top: str = ""):
         if inv["memo"]:
             how += f"\n⚠️ <b>MEMO / Tag:</b> <code>{esc(inv['memo'])}</code> — обязательно укажите, иначе деньги не дойдут"
     lines.append(how)
-    lines.append("⚠️ Отправьте <b>ровно</b> эту сумму — по ней бот узнаёт ваш платёж. "
-                 "Если переводите с биржи, на адрес должна прийти ровно эта сумма (комиссию сети добавьте сверху).")
-    status = {"pending": f"⏳ Ждём оплату до {services.fmt_date(inv['expires_at'])[11:]}",
-              "expired": "⌛ Время вышло. Если уже оплатили — бот засчитает оплату в течение суток",
+    exchange = "" if inv["method"] == "pay" else (" Если переводите с биржи, на адрес должна прийти ровно "
+                                                   "эта сумма (комиссию сети добавьте сверху).")
+    lines.append(f"⚠️ Отправьте <b>ровно</b> эту сумму.{exchange}\n"
+                 "После оплаты нажмите <b>«✅ Я оплатил»</b> и пришлите ID транзакции.")
+    status = {"pending": f"⏳ Ждём оплату до {services.fmt_date(inv['expires_at'])[:16]}",
+              "expired": "⌛ Время вышло. Если уже оплатили — нажмите «✅ Я оплатил» и пришлите TxID",
+              "review": "🕵️ Оплата на проверке у администратора — вы получите сообщение",
               "paid": "✅ Оплачен — ключи начислены",
               "cancelled": "✖️ Отменён"}[inv["status"]]
     lines.append(f"<b>Статус:</b> {status}")
     rows = []
-    if inv["status"] in ("pending", "expired"):
-        rows.append([("🔄 Проверить оплату", f"byc:{inv['id']}")])
+    if payments.can_confirm(inv):
+        rows.append([("✅ Я оплатил — ввести TxID", f"byp:{inv['id']}")])
     if inv["status"] == "pending":
         rows.append([("✖️ Отменить счёт", f"byx:{inv['id']}")])
     rows.append(nav())
-    return screen(f"🧾 Счёт №{inv['id']}", top, *lines,
-                  hint="Бот проверяет оплату сам каждые 30 секунд и пришлёт сообщение"), ikb(*rows)
+    return screen(f"🧾 Счёт №{inv['id']}", top, *lines), ikb(*rows)
 
 
 def parse_amount(text: str) -> Decimal | None:
@@ -509,21 +523,100 @@ def build_sales_router(cfg: Config) -> Router:
         inv = db.invoice(iid)
         return inv if inv and dealer and inv["dealer_id"] == dealer["id"] else None
 
-    @r.callback_query(F.data.startswith("byc:"))
-    async def cb_buy_check(cb: CallbackQuery, db: DB, bot: Bot, role: str, dealer):
+    def txid_screen(inv, error: str = ""):
+        return (screen(f"🧾 Счёт №{inv['id']} · подтверждение оплаты",
+                       fields(("Сумма", f"{inv['amount']} USDT"), ("Способ", payments.method_name(inv["method"]))),
+                       "Пришлите <b>ID транзакции</b> одним сообщением.", error or None,
+                       hint=f"Где взять: {txid_help(inv['method'])}"),
+                ikb(nav(f"byi:{inv['id']}")))
+
+    @r.callback_query(F.data.startswith("byi:"))
+    async def cb_invoice(cb: CallbackQuery, state: FSMContext, db: DB, role: str, dealer):
+        await state.clear()
         inv = own_invoice(db, dealer, int(cb.data[4:]))
         if not inv:
             return await cb.answer("Счёт не найден", show_alert=True)
-        await cb.answer("Проверяю…")
-        top = ""
+        await cb.answer()
+        await show(cb, *invoice_screen(db, inv))
+
+    @r.callback_query(F.data.startswith("byp:"))
+    async def cb_paid(cb: CallbackQuery, state: FSMContext, db: DB, role: str, dealer):
+        inv = own_invoice(db, dealer, int(cb.data[4:]))
+        if not inv or not payments.can_confirm(inv):
+            return await cb.answer("По этому счёту оплату уже нельзя подтвердить", show_alert=True)
+        await cb.answer()
+        await state.set_state(Buy.txid)
+        await state.update_data(invoice=inv["id"])
+        await show(cb, *txid_screen(inv))
+
+    @r.message(Buy.txid, F.text)
+    async def paid_txid(m: Message, state: FSMContext, db: DB, bot: Bot, role: str, dealer):
+        inv = own_invoice(db, dealer, (await state.get_data()).get("invoice"))
+        if not inv or not payments.can_confirm(inv):
+            await state.clear()
+            return await show(m, screen("🧾 Счёт", "По этому счёту оплату уже нельзя подтвердить."), ikb(nav("buy")))
+        raw = m.text.strip()
         try:
-            await payments.check_payments(bot, db, cfg)
-        except BinanceError:
-            top = "⚠️ Не удалось связаться с Binance — бот проверит ещё раз автоматически"
-        inv = db.invoice(inv["id"])
-        if not top and inv["status"] != "paid":
-            top = "⏳ Оплата пока не найдена. Если только что отправили — подождите пару минут"
-        await show(cb, *invoice_screen(db, inv, top=top))
+            res = await payments.verify_tx(db, inv, raw)
+        except BinanceError as e:
+            await services.notify_admins(bot, cfg, f"⚠️ <b>Не удалось проверить оплату</b> (счёт №{inv['id']})\n{esc(str(e))}")
+            return await show(m, *txid_screen(inv, "⚠️ Не удалось связаться с Binance. Попробуйте через пару минут — "
+                                                   "администратор уже получил уведомление."))
+        if res.status == "bad":
+            return await show(m, *txid_screen(inv, "⚠️ Это не похоже на ID транзакции. Скопируйте его целиком."))
+        if res.status == "not_found":
+            return await show(m, *txid_screen(inv, "❌ <b>Оплата не получена.</b> Транзакция с таким ID не найдена "
+                                                   "среди поступлений. Проверьте ID, сеть и адрес. Если только что "
+                                                   "отправили — подождите 2–5 минут и пришлите ID ещё раз."))
+        if res.status == "used":
+            return await show(m, *txid_screen(inv, "❌ Эта транзакция уже засчитана по другому счёту."))
+        if res.status == "pending":
+            return await show(m, *txid_screen(inv, "⏳ Транзакция найдена, но ещё не подтверждена сетью. "
+                                                   "Подождите несколько минут и пришлите ID ещё раз."))
+        await state.clear()
+        if res.status == "review":
+            payments.save_claim(db, inv, res.tx, res.reason)
+            d = db.dealer(inv["dealer_id"])
+            await services.notify_admins(
+                bot, cfg,
+                f"🕵️ <b>Оплата на проверку</b> · счёт №{inv['id']}\n"
+                f"Диллер: <b>{esc(d['name']) if d else '?'}</b> · ключей: {inv['qty']}\n"
+                f"По счёту: <b>{inv['amount']} USDT</b> · {esc(payments.method_name(inv['method']))}\n"
+                f"Пришло: <b>{payments.fmt(res.tx['amount'])} USDT</b> · {esc(payments.method_name(res.tx['network']))}\n"
+                f"Причина: {esc(res.reason)}\nTxID: <code>{esc(res.tx['txid'])}</code>",
+                reply_markup=ikb([("✅ Засчитать", f"pvok:{inv['id']}"), ("❌ Отклонить", f"pvno:{inv['id']}")]))
+            return await show(m, *invoice_screen(db, db.invoice(inv["id"]),
+                                                 top=f"🕵️ Платёж найден, но {esc(res.reason)}. "
+                                                     "Отправлено администратору на проверку."))
+        await payments.credit(bot, db, cfg, inv, res.tx["txid"])
+        await show(m, *invoice_screen(db, db.invoice(inv["id"]), top="✅ Оплата подтверждена — ключи начислены"))
+
+    # ручная проверка спорной оплаты (админ)
+    @r.callback_query(F.data.startswith("pvok:") | F.data.startswith("pvno:"))
+    async def cb_review(cb: CallbackQuery, db: DB, bot: Bot, role: str):
+        if not await admin_only(cb, role):
+            return
+        iid = int(cb.data.split(":")[1])
+        inv, c = db.invoice(iid), payments.claim(db, iid)
+        if not inv or not c or inv["status"] != "review":
+            await cb.answer("Уже обработано", show_alert=True)
+            return await cb.message.edit_reply_markup(reply_markup=None)
+        dealer = db.dealer(inv["dealer_id"])
+        if cb.data.startswith("pvok:"):
+            if db.txid_used(c["txid"]):
+                return await cb.answer("Эта транзакция уже засчитана по другому счёту", show_alert=True)
+            await payments.credit(bot, db, cfg, inv, c["txid"])
+            note = "✅ Засчитано"
+        else:
+            db.set_invoice_status(iid, "cancelled")
+            if dealer and dealer["tg_id"]:
+                await services.safe_send(bot, dealer["tg_id"],
+                                         f"❌ <b>Оплата по счёту №{iid} отклонена</b> администратором.\n"
+                                         "Если это ошибка — напишите администратору.")
+            note = "❌ Отклонено"
+        db.set_setting(f"claim_{iid}", "")
+        await cb.answer(note)
+        await cb.message.edit_text(f"{cb.message.html_text}\n\n<b>{note}</b>", reply_markup=None)
 
     @r.callback_query(F.data.startswith("byx:"))
     async def cb_buy_cancel(cb: CallbackQuery, db: DB, role: str, dealer):

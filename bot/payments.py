@@ -1,11 +1,16 @@
-"""Продажа ключей диллерам с автоматической проверкой оплаты через Binance.
+"""Продажа ключей диллерам с проверкой оплаты по ID транзакции (TxID) через Binance.
 
 Как это работает:
   1. Диллер выбирает количество ключей и способ оплаты (Binance Pay или USDT в нужной сети).
-  2. Бот создаёт счёт с УНИКАЛЬНОЙ суммой (например 30.37 USDT) — по ней платёж узнаётся среди других.
-  3. Раз в 30 секунд бот смотрит историю Binance владельца (пополнения и Binance Pay).
-     Пришла ровно такая сумма после создания счёта → счёт оплачен → диллеру начисляется пакет ключей.
-  4. Пакет: N ключей; все ключи из пакета отключатся через «срок пакета» дней от момента оплаты.
+  2. Бот создаёт счёт с УНИКАЛЬНОЙ суммой (например 30.37 USDT).
+  3. Диллер платит, жмёт «✅ Я оплатил» и присылает ID транзакции (TxID / Order ID).
+  4. Бот ищет эту транзакцию в истории Binance владельца:
+       • нашлась, зачислена, сеть и сумма совпадают → счёт оплачен, диллеру начисляется пакет;
+       • не нашлась → «оплата не получена»; ещё не подтверждена сетью → «подождите»;
+       • нашлась, но сумма/сеть другие → отправляется админу на ручную проверку.
+     Один TxID засчитывается только один раз. Уникальная сумма не даёт «украсть» чужой TxID
+     (транзакции в блокчейне видны всем, но сумма чужой оплаты не совпадёт с вашим счётом).
+  5. Пакет: N ключей; все ключи из пакета отключатся через «срок пакета» дней от момента оплаты.
 """
 from __future__ import annotations
 
@@ -13,6 +18,7 @@ import asyncio
 import html
 import logging
 import random
+import re
 import time
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_DOWN
@@ -27,7 +33,8 @@ from .db import DB
 
 log = logging.getLogger(__name__)
 esc = html.escape
-INVOICE_TTL = 60 * 60            # счёт ждёт оплату час (поздние оплаты ещё сутки засчитываются)
+INVOICE_TTL = 24 * 60 * 60       # счёт ждёт оплату сутки
+LATE_WINDOW = 3 * 24 * 60 * 60   # TxID по счёту принимается 3 суток с момента создания
 CENT = Decimal("0.01")
 
 # названия сетей для людей (Binance отдаёт свои, но короткие привычнее)
@@ -98,7 +105,7 @@ def fmt(amount: Decimal) -> str:
 
 def unique_amount(db: DB, base: Decimal) -> Decimal:
     """base + несколько центов, которых нет среди открытых счетов — чтобы узнать, кто заплатил."""
-    taken = {Decimal(i["amount"]) for i in db.open_invoices()}
+    taken = {Decimal(i["amount"]) for i in db.open_invoices(LATE_WINDOW)}
     cents = list(range(1, 100))
     random.shuffle(cents)
     for c in cents:
@@ -146,46 +153,99 @@ async def credit(bot: Bot, db: DB, cfg: Config, inv, txid: str) -> Optional[int]
     return pid
 
 
-async def check_payments(bot: Bot, db: DB, cfg: Config) -> list[int]:
-    """Проверить открытые счета по истории Binance. → id оплаченных счетов."""
-    now = int(time.time())
-    for inv in db.open_invoices():
-        if inv["status"] == "pending" and inv["expires_at"] < now:
-            db.set_invoice_status(inv["id"], "expired")
-    invoices = db.open_invoices()
-    s = sale(db)
-    if not invoices or not s.binance_ready:
-        return []
-    since_ms = (min(i["created_at"] for i in invoices) - 300) * 1000
+# ---------------- проверка по TxID ----------------
+@dataclass
+class TxCheck:
+    """Результат проверки TxID.
+    status: ok | bad | not_found | used | pending | review"""
+    status: str
+    tx: Optional[dict] = None
+    reason: str = ""          # для review: почему нужна ручная проверка
+
+
+def norm_txid(text: str) -> str:
+    """TxID для сравнения: из ссылки на обозреватель берётся хвост, без пробелов, регистра и 0x."""
+    t = (text or "").strip()
+    if "/" in t:
+        t = t.split("?")[0].split("#")[0].rstrip("/").split("/")[-1]
+    t = re.sub(r"\s+", "", t).lower()
+    return t[2:] if t.startswith("0x") else t
+
+
+def _matches(tx: dict, q: str) -> bool:
+    for raw in tx["ids"]:
+        n = norm_txid(raw)
+        if n and (n == q or (len(q) >= 8 and n.endswith(q))):   # «Off-chain transfer 123…» → 123…
+            return True
+    return False
+
+
+def can_confirm(inv) -> bool:
+    return inv["status"] in ("pending", "expired") and inv["created_at"] > time.time() - LATE_WINDOW
+
+
+async def verify_tx(db: DB, inv, raw: str) -> TxCheck:
+    """Найти TxID в истории Binance владельца и сверить со счётом. Бросает BinanceError."""
+    q = norm_txid(raw)
+    if len(q) < 6 or len(q) > 200:
+        return TxCheck("bad")
+    since_ms = (inv["created_at"] - 600) * 1000
     bn = client(db)
-    deposits = await bn.deposits(since_ms) if any(i["method"] != "pay" for i in invoices) else []
-    pays = await bn.pay_incoming(since_ms) if any(i["method"] == "pay" for i in invoices) else []
-    paid = []
-    for inv in invoices:
-        amount = Decimal(inv["amount"])
-        pool = pays if inv["method"] == "pay" else [d for d in deposits if d["network"] == inv["method"]]
-        for tx in pool:
-            if tx["amount"] == amount and tx["time"] >= (inv["created_at"] - 300) * 1000 \
-                    and not db.txid_used(tx["txid"]):
-                if await credit(bot, db, cfg, inv, tx["txid"]):
-                    paid.append(inv["id"])
-                break
-    return paid
+    is_pay = inv["method"] == "pay"
+    primary = await (bn.pay_incoming(since_ms) if is_pay else bn.deposits(since_ms))
+    tx = next((t for t in primary if _matches(t, q)), None)
+    other_method = False
+    if tx is None:   # вдруг заплатил не тем способом (Pay вместо сети или наоборот)
+        try:
+            other = await (bn.deposits(since_ms) if is_pay else bn.pay_incoming(since_ms))
+        except BinanceError:
+            other = []
+        tx = next((t for t in other if _matches(t, q)), None)
+        other_method = tx is not None
+    if tx is None:
+        return TxCheck("not_found")
+    if db.txid_used(tx["txid"]):
+        return TxCheck("used", tx)
+    if not tx["credited"]:
+        if tx["status"] in (0, 8):     # ждёт подтверждений сети
+            return TxCheck("pending", tx)
+        return TxCheck("review", tx, f"статус пополнения в Binance: {tx['status']}")
+    if other_method:
+        return TxCheck("review", tx, f"оплачено через {method_name(tx['network'])}, "
+                                     f"а счёт был на {method_name(inv['method'])}")
+    if not is_pay and tx["network"] != inv["method"]:
+        return TxCheck("review", tx, f"пришло в сети {network_name(tx['network'])}, "
+                                     f"а счёт был на {network_name(inv['method'])}")
+    expected = Decimal(inv["amount"])
+    if tx["amount"].quantize(CENT, rounding=ROUND_DOWN) != expected:
+        return TxCheck("review", tx, f"пришло {fmt(tx['amount'])} USDT, а по счёту {inv['amount']} USDT")
+    return TxCheck("ok", tx)
+
+
+def save_claim(db: DB, inv, tx: dict, reason: str) -> None:
+    """Запомнить транзакцию, которую админ должен проверить вручную."""
+    db.set_setting(f"claim_{inv['id']}", f"{tx['txid']}|{fmt(tx['amount'])}|{tx['network']}|{reason}")
+    db.set_invoice_status(inv["id"], "review")
+
+
+def claim(db: DB, iid: int) -> Optional[dict]:
+    raw = db.get_setting(f"claim_{iid}")
+    if not raw:
+        return None
+    txid, amount, network, reason = (raw.split("|", 3) + ["", "", ""])[:4]
+    return {"txid": txid, "amount": amount, "network": network, "reason": reason}
 
 
 async def payments_loop(bot: Bot, db: DB, cfg: Config) -> None:
-    """Каждые 30 секунд проверяет оплаты (только когда есть открытые счета)."""
-    last_error_note = 0.0
+    """Раз в 5 минут помечает просроченные счета (оплату проверяет диллер по TxID)."""
     while True:
         try:
-            await check_payments(bot, db, cfg)
+            now = int(time.time())
+            for inv in db.open_invoices():
+                if inv["status"] == "pending" and inv["expires_at"] < now:
+                    db.set_invoice_status(inv["id"], "expired")
         except asyncio.CancelledError:
             raise
-        except BinanceError as e:
-            log.warning("Проверка оплат: %s", e)
-            if time.time() - last_error_note > 3600:   # не чаще раза в час
-                last_error_note = time.time()
-                await services.notify_admins(bot, cfg, f"⚠️ <b>Не удаётся проверить оплаты</b>\n{esc(str(e))}")
         except Exception:
-            log.exception("Ошибка проверки оплат")
-        await asyncio.sleep(30)
+            log.exception("Ошибка обработки счетов")
+        await asyncio.sleep(300)

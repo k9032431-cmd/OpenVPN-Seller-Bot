@@ -86,20 +86,27 @@ class Binance:
         return data["address"], (data.get("tag") or None)
 
     async def deposits(self, since_ms: int) -> list[dict]:
-        """Зачисленные пополнения USDT: [{txid, amount, network, time}]."""
+        """Пополнения USDT (все статусы): [{txid, amount, network, time, status, credited}]."""
         data = await self._get("/sapi/v1/capital/deposit/hisrec", {"coin": COIN, "startTime": since_ms})
-        return [{"txid": str(d.get("txId") or d.get("id")), "amount": _dec(d.get("amount")),
-                 "network": d.get("network"), "time": int(d.get("insertTime", 0))}
-                for d in data if int(d.get("status", 0)) in (1, 6)]   # 1 — зачислено, 6 — зачислено, вывод позже
+        result = []
+        for d in data:
+            status = int(d.get("status", 0))
+            result.append({"txid": str(d.get("txId") or d.get("id")), "ids": [str(d.get("txId") or "")],
+                           "amount": _dec(d.get("amount")), "network": d.get("network"),
+                           "time": int(d.get("insertTime", 0)), "status": status,
+                           "credited": status in (1, 6)})   # 1 — зачислено, 6 — зачислено, вывод позже
+        return result
 
     async def pay_incoming(self, since_ms: int) -> list[dict]:
-        """Входящие переводы Binance Pay в USDT: [{txid, amount, time}]."""
+        """Входящие переводы Binance Pay в USDT: [{txid, ids, amount, time, credited}]."""
         data = await self._get("/sapi/v1/pay/transactions", {"startTime": since_ms, "limit": 100})
         rows = data.get("data", []) if isinstance(data, dict) else []
         result = []
         for t in rows:
             amount = _dec(t.get("amount"))
             if t.get("currency") == COIN and amount > 0:
-                result.append({"txid": "pay:" + str(t.get("transactionId")), "amount": amount,
-                               "time": int(t.get("transactionTime", 0))})
+                ids = [str(t.get(k)) for k in ("transactionId", "orderId", "prepayId") if t.get(k)]
+                result.append({"txid": "pay:" + str(t.get("transactionId")), "ids": ids, "amount": amount,
+                               "network": "pay", "time": int(t.get("transactionTime", 0)), "status": 1,
+                               "credited": True})
         return result

@@ -79,7 +79,7 @@ CREATE TABLE IF NOT EXISTS invoices (        -- счета на оплату
     method      TEXT    NOT NULL,               -- pay | сеть Binance (BSC, TRX, TON…)
     address     TEXT,
     memo        TEXT,
-    status      TEXT    NOT NULL DEFAULT 'pending',   -- pending | expired | paid | cancelled
+    status      TEXT    NOT NULL DEFAULT 'pending',   -- pending | expired | review | paid | cancelled
     created_at  INTEGER NOT NULL,
     expires_at  INTEGER NOT NULL,
     paid_at     INTEGER,
@@ -503,9 +503,10 @@ class DB:
         return self.conn.execute("SELECT * FROM invoices WHERE id=?", (iid,)).fetchone()
 
     def open_invoices(self, late_window: int = 86400) -> list[sqlite3.Row]:
-        """Ждут оплаты + просроченные за последние сутки (вдруг оплатили с опозданием)."""
+        """Ждут оплаты / на проверке + просроченные за late_window (вдруг оплатили с опозданием)."""
         return self.conn.execute(
-            "SELECT * FROM invoices WHERE status='pending' OR (status='expired' AND created_at>?) ORDER BY id",
+            "SELECT * FROM invoices WHERE status IN ('pending','review') OR (status='expired' AND created_at>?)"
+            " ORDER BY id",
             (int(time.time()) - late_window,)).fetchall()
 
     def set_invoice_status(self, iid: int, status: str) -> None:
