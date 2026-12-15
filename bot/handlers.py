@@ -24,7 +24,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from . import engine, services, texts
+from . import engine, mailer, payments, services, texts
 from .config import Config
 from .db import DB
 from .engine import ERRORS, NAME_RE, Fleet, is_valid_host
@@ -242,17 +242,26 @@ def home_screen(cfg: Config, db: DB, uid: int):
                  [(texts.BTN_KEYS, "kp:0:a"), (texts.BTN_USERS, "ul:0:a")],
                  [(texts.BTN_SERVERS, "sl"), (texts.BTN_SCRIPTS, "sc:list")],
                  [(texts.BTN_DEALERS, "dls"), (texts.BTN_BCAST, "bc")],
+                 [(texts.BTN_SALES, "sales"), (texts.BTN_SETTINGS, "settings")],
                  [(texts.BTN_HELP, "help")])
         return screen("🏠 Главное меню", *blocks, hint="Выберите раздел"), kb
     if role == "dealer":
         active, total = db.dealer_counts(dealer["id"])
-        kb = ikb([(texts.BTN_NEW, "new")],
-                 [(texts.BTN_MY_KEYS, f"kp:0:d{dealer['id']}"), (texts.BTN_MY_USERS, f"ul:0:d{dealer['id']}")],
-                 [(texts.BTN_HELP, "help")])
+        rows = [[(texts.BTN_NEW, "new")],
+                [(texts.BTN_MY_KEYS, f"kp:0:d{dealer['id']}"), (texts.BTN_MY_USERS, f"ul:0:d{dealer['id']}")]]
+        package = None
+        if payments.sale_on(db):
+            rows.append([(texts.BTN_BUY, "buy")])
+            left = db.credits_left(dealer["id"])
+            soonest = db.active_purchases(dealer["id"])
+            package = (f"<b>📦 Можно создать ключей: {left}</b>" +
+                       (f"\nБлижайший пакет действует до {services.fmt_date(soonest[0]['expires_at'])[:10]}"
+                        if soonest else "\nКупите пакет ключей: «💳 Купить ключи»"))
+        rows.append([(texts.BTN_HELP, "help")])
         return screen("🏠 Главное меню",
                       fields(("👤 Диллер", esc(dealer["name"])), ("🔑 Активных ключей", limit_text(db, dealer)),
                              ("📦 Всего ключей", total)),
-                      hint="Выберите раздел"), kb
+                      package, hint="Выберите раздел"), ikb(*rows)
     if role == "blocked":
         return texts.DEALER_BLOCKED, None
     return client_home(db, uid)
@@ -327,22 +336,30 @@ def key_screen(db: DB, c, bot_username: str, scope: str, admin_view: bool, top: 
         ("Срок", services.fmt_until(c["expires_at"])),
         ("Создан", services.fmt_date(c["created_at"])[:10]),
         ("Заметка", esc(c["note"]) if c["note"] else None),
+        ("Email", esc(c["email"]) if c["email"] else None),
     ) + f"\nКлиент: <b>{client}</b>"
     link = None
     if c["status"] == "active" and not c["tg_id"]:
         link = f"<b>🔗 Ссылка для клиента</b>\n{invite_link(bot_username, c['invite_token'])}"
     i = c["id"]
     back = nav(f"kp:0:{scope}")
+    packaged = not admin_view and payments.sale_on(db)   # диллер работает по оплаченным пакетам
     if c["status"] != "active":
-        renew = [("♻️ 30 дней", f"kn:{i}:30:{scope}"), ("♻️ 90 дней", f"kn:{i}:90:{scope}"),
-                 ("♻️ Бессрочно", f"kn:{i}:0:{scope}")]
-        renew_own = [("✏️ Свой срок", f"kt:{i}:ren:{scope}")]
-        return screen(f"🔑 {c['name']}", top, info,
-                      "<b>♻️ Возобновить ключ</b>\nБот создаст ключ на сервере заново и сам отправит клиенту новый файл."), \
-            ikb(renew, renew_own, [("🗑 Удалить ключ", f"kd:{i}:{scope}")], back)
+        if packaged:
+            renew_rows = [[("♻️ Возобновить (1 ключ из пакета)", f"kn:{i}:pkg:{scope}")]]
+            about = "Ключ создастся заново и будет действовать до конца пакета."
+        else:
+            renew_rows = [[("♻️ 30 дней", f"kn:{i}:30:{scope}"), ("♻️ 90 дней", f"kn:{i}:90:{scope}"),
+                           ("♻️ Бессрочно", f"kn:{i}:0:{scope}")], [("✏️ Свой срок", f"kt:{i}:ren:{scope}")]]
+            about = "Бот создаст ключ на сервере заново и сам отправит клиенту новый файл."
+        return screen(f"🔑 {c['name']}", top, info, f"<b>♻️ Возобновить ключ</b>\n{about}"), \
+            ikb(*renew_rows, [("🗑 Удалить ключ", f"kd:{i}:{scope}")], back)
+    extend_rows = [] if packaged else [
+        [("+30 дней", f"ke:{i}:30:{scope}"), ("+90 дней", f"ke:{i}:90:{scope}"), ("♾ Бессрочно", f"ke:{i}:0:{scope}")],
+        [("✏️ Свой срок", f"kt:{i}:ext:{scope}")]]
     kb = ikb([("📄 Файл ключа", f"kf:{i}"), ("🔗 Новая ссылка", f"kl:{i}:{scope}")],
-             [("+30 дней", f"ke:{i}:30:{scope}"), ("+90 дней", f"ke:{i}:90:{scope}"), ("♾ Бессрочно", f"ke:{i}:0:{scope}")],
-             [("✏️ Свой срок", f"kt:{i}:ext:{scope}")],
+             [("📧 Отправить на email", f"km:{i}:{scope}")],
+             *extend_rows,
              [("⛔ Отключить", f"kr:{i}:{scope}"), ("🗑 Удалить", f"kd:{i}:{scope}")],
              back)
     hint = "Перешлите ссылку клиенту — он нажмёт «Запустить» и получит ключ" if link else ""
@@ -468,9 +485,11 @@ def dealer_screen(db: DB, did: int, bot_username: str, top: str = ""):
     info = fields(("Статус", "🟢 Активен" if d["active"] else "⏸ Заблокирован"),
                   ("Telegram", tg or "ещё не открыл ссылку"),
                   ("Активных ключей", limit_text(db, d)), ("Всего ключей", total),
-                  ("Добавлен", services.fmt_date(d["created_at"])[:10]))
+                  ("Добавлен", services.fmt_date(d["created_at"])[:10]),
+                  ("Можно создать по пакетам", db.credits_left(did) if payments.sale_on(db) else None))
     link = None if d["tg_id"] else f"<b>🔗 Ссылка для диллера</b>\n{invite_link(bot_username, d['invite_token'])}"
     kb = ikb([("📋 Ключи диллера", f"kp:0:d{did}"), ("🎚 Лимит ключей", f"dlm:{did}")],
+             [("🎁 Выдать ключи (пакет)", f"dg:{did}")],
              [("⏸ Заблокировать", f"dlb:{did}") if d["active"] else ("▶️ Разблокировать", f"dlb:{did}"),
               ("🔗 Новая ссылка", f"dll:{did}")],
              [("🗑 Удалить диллера", f"dld:{did}")],
@@ -1139,6 +1158,8 @@ def build_staff_router(cfg: Config) -> Router:
             active, _ = db.dealer_counts(dealer["id"])
             return await show(cb, screen("➕ Новый ключ", texts.DEALER_LIMIT_REACHED.format(
                 active=active, limit=dealer["key_limit"])), ikb([(texts.BTN_MY_KEYS, f"kp:0:d{dealer['id']}")], nav()))
+        if role == "dealer" and payments.sale_on(db) and db.credits_left(dealer["id"]) == 0:
+            return await show(cb, screen("➕ Новый ключ", texts.NO_CREDITS), ikb([(texts.BTN_BUY, "buy")], nav()))
         servers, scripts = db.servers(), db.scripts(only_enabled=True)
         if not scripts or not servers:
             if role == "admin":
@@ -1178,7 +1199,7 @@ def build_staff_router(cfg: Config) -> Router:
         await show(cb, *new_key_screen(db, await state.get_data(), NAME_Q))
 
     @r.message(NewKey.name, F.text)
-    async def new_name(m: Message, state: FSMContext, db: DB):
+    async def new_name(m: Message, state: FSMContext, db: DB, fleet: Fleet, bot_username: str, role: str, dealer):
         parts = m.text.strip().split(maxsplit=1)
         name, note = parts[0], (parts[1] if len(parts) > 1 else None)
         data = await state.get_data()
@@ -1189,6 +1210,8 @@ def build_staff_router(cfg: Config) -> Router:
         if old and old["status"] == "active":
             return await show(m, *new_key_screen(db, data, NAME_Q, f"Ключ {name} уже есть — придумайте другое имя"))
         await state.update_data(name=name, note=note)
+        if role == "dealer" and payments.sale_on(db):   # срок задаёт пакет — не спрашиваем
+            return await create_key(m, state, 0, db, fleet, bot_username, role, dealer)
         await state.set_state(NewKey.days)
         await show(m, *new_key_screen(db, await state.get_data(), DAYS_Q, kb_rows=DAYS_ROWS))
 
@@ -1201,6 +1224,9 @@ def build_staff_router(cfg: Config) -> Router:
             active, _ = db.dealer_counts(dealer["id"])
             return await show(event, screen("➕ Новый ключ", texts.DEALER_LIMIT_REACHED.format(
                 active=active, limit=db.dealer(dealer["id"])["key_limit"])), ikb(nav()))
+        packaged = role == "dealer" and payments.sale_on(db)
+        if packaged and db.credits_left(dealer["id"]) == 0:
+            return await show(event, screen("➕ Новый ключ", texts.NO_CREDITS), ikb([(texts.BTN_BUY, "buy")], nav()))
         header = screen(f"🔑 Создание ключа {name}", fields(("Сервер", name_of(server)), ("VPN", name_of(script))))
         panel = await show(event, header)
         live = Live(panel, header)
@@ -1217,6 +1243,11 @@ def build_staff_router(cfg: Config) -> Router:
                             dealer_id=dealer["id"] if role == "dealer" else None)
         if until:   # срок задан датой — ставим точную дату окончания
             db.set_expiry(cid, until)
+        if packaged:   # списываем 1 ключ из пакета; ключ живёт до конца пакета
+            p = db.take_credit(dealer["id"])
+            if p:
+                db.set_expiry(cid, p["expires_at"])
+                db.set_purchase(cid, p["id"])
         c = db.get(cid)
         scope, _ = resolve_scope(role, dealer)
         text, kb = key_screen(db, c, bot_username, scope, role == "admin", top="✅ Ключ создан")
@@ -1318,7 +1349,8 @@ def build_staff_router(cfg: Config) -> Router:
     @r.callback_query(F.data.startswith("kn:"))
     async def cb_renew(cb: CallbackQuery, db: DB, fleet: Fleet, bot: Bot, bot_username: str, role: str, dealer):
         cid, args, scope = parse(cb, role, dealer)
-        await do_renew(cb, db, fleet, bot, bot_username, role, dealer, cid, scope, int(args[0]), None)
+        days = 0 if args[0] == "pkg" else int(args[0])
+        await do_renew(cb, db, fleet, bot, bot_username, role, dealer, cid, scope, days, None)
 
     async def do_renew(event, db: DB, fleet: Fleet, bot: Bot, bot_username: str, role: str, dealer,
                        cid: int, scope: str, days: int, until_ts: Optional[int]):
@@ -1335,6 +1367,9 @@ def build_staff_router(cfg: Config) -> Router:
         if role == "dealer" and db.dealer_slots_left(dealer["id"]) == 0:
             active, _ = db.dealer_counts(dealer["id"])
             return await alert(f"Лимит ключей исчерпан: {active} из {dealer['key_limit']}")
+        packaged = role == "dealer" and payments.sale_on(db)
+        if packaged and db.credits_left(dealer["id"]) == 0:
+            return await alert("В пакетах не осталось ключей. Купите пакет: 🏠 Главное меню → 💳 Купить ключи")
         if c["server_id"] in fleet.busy:
             return await alert("На сервере сейчас идёт операция, попробуйте через минуту")
         if cb:
@@ -1354,6 +1389,11 @@ def build_staff_router(cfg: Config) -> Router:
             fleet.busy.discard(c["server_id"])
         if until_ts:   # срок задан датой
             db.set_expiry(cid, until_ts)
+        if packaged:
+            p = db.take_credit(dealer["id"])
+            if p:
+                db.set_expiry(cid, p["expires_at"])
+                db.set_purchase(cid, p["id"])
         top = "✅ Ключ снова активен" + ("" if name == c["name"] else f" (новое имя: {name})")
         top += " — клиенту отправлен новый файл" if c["tg_id"] else ""
         await show_key(event, db, cid, scope, bot_username, role, dealer, top=top)
@@ -1388,6 +1428,9 @@ def build_staff_router(cfg: Config) -> Router:
         await state.clear()
         if not can_manage(role, dealer, c):
             return await show(m, screen("🔑 Ключ не найден"), ikb(nav()))
+        if role == "dealer" and payments.sale_on(db):
+            return await show(m, screen("🔑 Срок ключа", "Срок ключа задаёт оплаченный пакет."),
+                              ikb(nav(f"k:{c['id']}:{data['scope']}")))
         if data["mode"] == "ren":
             return await do_renew(m, db, fleet, bot, bot_username, role, dealer, c["id"], data["scope"], days, until_ts)
         if c["status"] != "active":
@@ -1536,6 +1579,8 @@ def build_staff_router(cfg: Config) -> Router:
         c = db.get(cid)
         if not can_manage(role, dealer, c) or c["status"] != "active":
             return await cb.answer("Ключ не активен", show_alert=True)
+        if role == "dealer" and payments.sale_on(db):
+            return await cb.answer("Срок ключа задаёт оплаченный пакет", show_alert=True)
         await cb.answer("Продлено")
         await do_extend(cb, db, bot, bot_username, role, dealer, c, scope, int(args[0]), None)
 

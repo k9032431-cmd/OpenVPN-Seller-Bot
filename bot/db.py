@@ -61,6 +61,31 @@ CREATE TABLE IF NOT EXISTS dealers (
     created_at   INTEGER NOT NULL,
     key_limit    INTEGER                         -- макс. активных ключей; NULL = без лимита
 );
+CREATE TABLE IF NOT EXISTS purchases (       -- пакеты ключей диллера (оплаченные или подаренные)
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    dealer_id  INTEGER NOT NULL,
+    qty        INTEGER NOT NULL,                -- сколько ключей можно создать
+    used       INTEGER NOT NULL DEFAULT 0,
+    amount     TEXT,                            -- сколько заплатил (USDT)
+    method     TEXT,                            -- pay | сеть (BSC, TRX…) | gift
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL                 -- ключи пакета отключатся в это время
+);
+CREATE TABLE IF NOT EXISTS invoices (        -- счета на оплату
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    dealer_id   INTEGER NOT NULL,
+    qty         INTEGER NOT NULL,
+    amount      TEXT    NOT NULL,               -- точная сумма к оплате (уникальная)
+    method      TEXT    NOT NULL,               -- pay | сеть Binance (BSC, TRX, TON…)
+    address     TEXT,
+    memo        TEXT,
+    status      TEXT    NOT NULL DEFAULT 'pending',   -- pending | expired | paid | cancelled
+    created_at  INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL,
+    paid_at     INTEGER,
+    txid        TEXT,
+    purchase_id INTEGER
+);
 CREATE TABLE IF NOT EXISTS server_scripts (
     server_id INTEGER NOT NULL,
     script_id INTEGER NOT NULL,
@@ -70,7 +95,8 @@ CREATE TABLE IF NOT EXISTS server_scripts (
 """
 
 # dealer_id: кто создал ключ (NULL — главный админ)
-CLIENT_COLUMNS = {"script_id": "INTEGER", "value": "BLOB", "filename": "TEXT", "dealer_id": "INTEGER"}
+CLIENT_COLUMNS = {"script_id": "INTEGER", "value": "BLOB", "filename": "TEXT", "dealer_id": "INTEGER",
+                  "email": "TEXT", "purchase_id": "INTEGER"}
 SCRIPT_FIELDS = {"name", "filename", "content", "source_url", "install_steps", "check_cmd", "key_steps",
                  "result_type", "result_path", "key_regex", "delete_steps", "ip_steps", "enabled"}
 # изменение этих полей требует повторной установки на серверах
@@ -419,3 +445,94 @@ class DB:
         """Точная дата окончания (None — бессрочно)."""
         with self.conn:
             self.conn.execute("UPDATE clients SET expires_at=?, warned=0 WHERE id=?", (expires_at, cid))
+
+    # ---------- email ключа ----------
+    def set_email(self, cid: int, email: Optional[str]) -> None:
+        with self.conn:
+            self.conn.execute("UPDATE clients SET email=? WHERE id=?", (email, cid))
+
+    def set_purchase(self, cid: int, purchase_id: Optional[int]) -> None:
+        with self.conn:
+            self.conn.execute("UPDATE clients SET purchase_id=? WHERE id=?", (purchase_id, cid))
+
+    # ---------- пакеты ключей диллера ----------
+    def add_purchase(self, dealer_id: int, qty: int, days: int, amount: Optional[str], method: str) -> int:
+        now = int(time.time())
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO purchases(dealer_id, qty, amount, method, created_at, expires_at) VALUES (?,?,?,?,?,?)",
+                (dealer_id, qty, amount, method, now, now + days * DAY))
+        return cur.lastrowid
+
+    def purchase(self, pid) -> Optional[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM purchases WHERE id=?", (pid,)).fetchone() if pid else None
+
+    def active_purchases(self, dealer_id: int) -> list[sqlite3.Row]:
+        """Пакеты, где ещё остались ключи и срок не истёк (сначала те, что раньше кончаются)."""
+        return self.conn.execute(
+            "SELECT * FROM purchases WHERE dealer_id=? AND used<qty AND expires_at>? ORDER BY expires_at",
+            (dealer_id, int(time.time()))).fetchall()
+
+    def credits_left(self, dealer_id: int) -> int:
+        return sum(p["qty"] - p["used"] for p in self.active_purchases(dealer_id))
+
+    def take_credit(self, dealer_id: int) -> Optional[sqlite3.Row]:
+        """Списать 1 ключ из пакета, который кончается раньше всех. → пакет или None."""
+        with self.conn:
+            for p in self.active_purchases(dealer_id):
+                cur = self.conn.execute("UPDATE purchases SET used=used+1 WHERE id=? AND used<qty", (p["id"],))
+                if cur.rowcount:
+                    return self.purchase(p["id"])
+        return None
+
+    def purchases_of(self, dealer_id: int, limit: int = 10) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM purchases WHERE dealer_id=? ORDER BY id DESC LIMIT ?",
+                                 (dealer_id, limit)).fetchall()
+
+    # ---------- счета на оплату ----------
+    def add_invoice(self, dealer_id: int, qty: int, amount: str, method: str, address: Optional[str],
+                    memo: Optional[str], ttl: int) -> int:
+        now = int(time.time())
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO invoices(dealer_id, qty, amount, method, address, memo, created_at, expires_at)"
+                " VALUES (?,?,?,?,?,?,?,?)", (dealer_id, qty, amount, method, address, memo, now, now + ttl))
+        return cur.lastrowid
+
+    def invoice(self, iid) -> Optional[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM invoices WHERE id=?", (iid,)).fetchone()
+
+    def open_invoices(self, late_window: int = 86400) -> list[sqlite3.Row]:
+        """Ждут оплаты + просроченные за последние сутки (вдруг оплатили с опозданием)."""
+        return self.conn.execute(
+            "SELECT * FROM invoices WHERE status='pending' OR (status='expired' AND created_at>?) ORDER BY id",
+            (int(time.time()) - late_window,)).fetchall()
+
+    def set_invoice_status(self, iid: int, status: str) -> None:
+        with self.conn:
+            self.conn.execute("UPDATE invoices SET status=? WHERE id=?", (status, iid))
+
+    def mark_invoice_paid(self, iid: int, txid: str, purchase_id: int) -> bool:
+        """→ False, если счёт уже оплачен (защита от двойного зачисления)."""
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE invoices SET status='paid', paid_at=?, txid=?, purchase_id=? WHERE id=? AND status<>'paid'",
+                (int(time.time()), txid, purchase_id, iid))
+        return cur.rowcount == 1
+
+    def txid_used(self, txid: str) -> bool:
+        return self.conn.execute("SELECT 1 FROM invoices WHERE txid=?", (txid,)).fetchone() is not None
+
+    def paid_invoices(self, limit: int = 10) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM invoices WHERE status='paid' ORDER BY paid_at DESC LIMIT ?",
+                                 (limit,)).fetchall()
+
+    # ---------- настройки (ключ → значение) ----------
+    def get_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        row = self.conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row[0] if row and row[0] is not None else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self.conn:
+            self.conn.execute("INSERT INTO settings(key, value) VALUES(?,?)"
+                              " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))

@@ -13,7 +13,7 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.types import BufferedInputFile
 
-from . import engine, texts
+from . import engine, mailer, texts
 from .config import Config
 from .db import DB
 from .engine import ERRORS, Fleet, Progress, _noop
@@ -70,10 +70,36 @@ async def send_key(bot: Bot, chat_id: int, client, caption: str) -> bool:
     return await _retrying(lambda: bot.send_message(chat_id, text))
 
 
+async def email_key(db: DB, c, caption: str) -> bool:
+    """Отправить ключ на email клиента (если email указан и почта настроена)."""
+    if not c["email"] or not mailer.configured(db) or not c["value"]:
+        return False
+    title = re.sub(r"<[^>]+>", "", caption.format(name=c["name"])).split("\n")[0].strip("🔑🌐🔄🔁✅ ")
+    try:
+        await mailer.send_key(db, c["email"], c["name"], c["filename"], bytes(c["value"]), title)
+        return True
+    except mailer.MailError as e:
+        log.warning("Email %s для ключа %s: %s", c["email"], c["name"], e)
+        return False
+
+
+async def deliver(bot: Bot, db: DB, c, caption: str) -> bool:
+    """Ключ клиенту: в Telegram (если открыл ссылку) и на email (если указан). → дошло хоть куда-то."""
+    ok = False
+    if c["tg_id"]:
+        ok = await send_key(bot, c["tg_id"], c, caption) or ok
+    if c["email"]:
+        ok = await email_key(db, c, caption) or ok
+    return ok
+
+
 async def push_configs(bot: Bot, db: DB, sid: int, caption: str) -> tuple[int, int]:
+    """Разослать актуальные ключи всем клиентам сервера (Telegram + email). → (дошло, не дошло)."""
     ok = fail = 0
-    for c in db.active_bound(sid):
-        if await send_key(bot, c["tg_id"], c, caption):
+    for c in db.active(sid):
+        if not c["tg_id"] and not c["email"]:
+            continue
+        if await deliver(bot, db, c, caption):
             ok += 1
         else:
             fail += 1
@@ -180,8 +206,7 @@ async def rebuild_server(bot: Bot, db: DB, fleet: Fleet, sid: int,
         db.move_client(c["id"], sid, c["name"], value, filename)
         fresh = db.get(c["id"])
         done.append(fresh)
-        if fresh["tg_id"]:
-            await send_key(bot, fresh["tg_id"], fresh, texts.REBUILT_CAPTION)
+        await deliver(bot, db, fresh, texts.REBUILT_CAPTION)
         ok += 1
     await notify_dealers(bot, db, done, texts.DEALER_REBUILT.format(server=esc(server["name"])))
     return ok, errors
@@ -217,8 +242,7 @@ async def transfer_clients(bot: Bot, db: DB, fleet: Fleet, src: int, dst: int,
         db.move_client(c["id"], dst, name, value, filename)
         moved = db.get(c["id"])
         moved_ids.append(c["id"])
-        if moved["tg_id"]:
-            await send_key(bot, moved["tg_id"], moved, texts.MOVED_CAPTION)
+        await deliver(bot, db, moved, texts.MOVED_CAPTION)
         ok += 1
     await notify_dealers(bot, db, [db.get(i) for i in moved_ids], texts.DEALER_MOVED.format(
         server=esc(target["name"])))
@@ -281,8 +305,7 @@ async def renew_key(bot: Bot, db: DB, fleet: Fleet, cid: int, days: int, progres
         raise last
     db.reactivate(cid, name, value, filename, days)
     fresh = db.get(cid)
-    if fresh["tg_id"]:
-        await send_key(bot, fresh["tg_id"], fresh, texts.RENEWED_USER)
+    await deliver(bot, db, fresh, texts.RENEWED_USER)
     if dealer_text:
         await tell_dealer(bot, db, fresh, dealer_text.format(name=name, until=fmt_until(fresh["expires_at"])))
     return name

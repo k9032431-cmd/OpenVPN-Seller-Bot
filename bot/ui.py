@@ -20,8 +20,8 @@ from typing import Optional, Union
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message,
-                           ReplyKeyboardMarkup)
+from aiogram.types import (CallbackQuery, InaccessibleMessage, InlineKeyboardButton, InlineKeyboardMarkup,
+                           KeyboardButton, Message, ReplyKeyboardMarkup)
 
 esc = html.escape
 
@@ -95,6 +95,9 @@ async def show(event: Union[CallbackQuery, Message], text: str, kb=None) -> Mess
     """
     if isinstance(event, CallbackQuery):
         msg = event.message
+        if msg is None or isinstance(msg, InaccessibleMessage):   # кнопка на старом (>48 ч) сообщении
+            chat_id = msg.chat.id if msg is not None else event.from_user.id
+            return await open_panel(event.bot, chat_id, text, kb)
         try:
             await msg.edit_text(text, reply_markup=kb, disable_web_page_preview=True)
             PANELS[msg.chat.id] = msg.message_id
