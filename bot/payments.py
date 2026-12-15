@@ -2,14 +2,13 @@
 
 Как это работает:
   1. Диллер выбирает количество ключей и способ оплаты (Binance Pay или USDT в нужной сети).
-  2. Бот создаёт счёт с УНИКАЛЬНОЙ суммой (например 30.37 USDT).
+  2. Бот создаёт счёт ровно на цену × количество (например 15 × 2 = 30 USDT).
   3. Диллер платит, жмёт «✅ Я оплатил» и присылает ID транзакции (TxID / Order ID).
   4. Бот ищет эту транзакцию в истории Binance владельца:
        • нашлась, зачислена, сеть и сумма совпадают → счёт оплачен, диллеру начисляется пакет;
        • не нашлась → «оплата не получена»; ещё не подтверждена сетью → «подождите»;
        • нашлась, но сумма/сеть другие → отправляется админу на ручную проверку.
-     Один TxID засчитывается только один раз. Уникальная сумма не даёт «украсть» чужой TxID
-     (транзакции в блокчейне видны всем, но сумма чужой оплаты не совпадёт с вашим счётом).
+     Один TxID засчитывается только один раз, и только если транзакция пришла после создания счёта.
   5. Пакет: N ключей; все ключи из пакета отключатся через «срок пакета» дней от момента оплаты.
 """
 from __future__ import annotations
@@ -17,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
-import random
 import re
 import time
 from dataclasses import dataclass
@@ -103,21 +101,9 @@ def fmt(amount: Decimal) -> str:
     return f"{amount.quantize(CENT, rounding=ROUND_DOWN)}"
 
 
-def unique_amount(db: DB, base: Decimal) -> Decimal:
-    """base + несколько центов, которых нет среди открытых счетов — чтобы узнать, кто заплатил."""
-    taken = {Decimal(i["amount"]) for i in db.open_invoices(LATE_WINDOW)}
-    cents = list(range(1, 100))
-    random.shuffle(cents)
-    for c in cents:
-        amount = (base + Decimal(c) * CENT).quantize(CENT)
-        if amount not in taken:
-            return amount
-    raise RuntimeError("Слишком много открытых счетов, попробуйте через несколько минут")
-
-
 async def create_invoice(db: DB, dealer_id: int, qty: int, method: str) -> int:
     s = sale(db)
-    amount = unique_amount(db, (s.price * qty).quantize(CENT))
+    amount = (s.price * qty).quantize(CENT)
     address = memo = None
     if method != "pay":
         cached = db.get_setting(f"addr_{method}")
@@ -217,7 +203,7 @@ async def verify_tx(db: DB, inv, raw: str) -> TxCheck:
         return TxCheck("review", tx, f"пришло в сети {network_name(tx['network'])}, "
                                      f"а счёт был на {network_name(inv['method'])}")
     expected = Decimal(inv["amount"])
-    if tx["amount"].quantize(CENT, rounding=ROUND_DOWN) != expected:
+    if tx["amount"].quantize(CENT, rounding=ROUND_DOWN) < expected:   # меньше — на проверку; ровно или больше — ок
         return TxCheck("review", tx, f"пришло {fmt(tx['amount'])} USDT, а по счёту {inv['amount']} USDT")
     return TxCheck("ok", tx)
 

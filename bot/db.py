@@ -75,7 +75,7 @@ CREATE TABLE IF NOT EXISTS invoices (        -- счета на оплату
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     dealer_id   INTEGER NOT NULL,
     qty         INTEGER NOT NULL,
-    amount      TEXT    NOT NULL,               -- точная сумма к оплате (уникальная)
+    amount      TEXT    NOT NULL,               -- сумма к оплате (цена × количество)
     method      TEXT    NOT NULL,               -- pay | сеть Binance (BSC, TRX, TON…)
     address     TEXT,
     memo        TEXT,
